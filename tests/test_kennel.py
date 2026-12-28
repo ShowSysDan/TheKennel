@@ -1,8 +1,8 @@
 """Tests for The Kennel (stdlib unittest; `python3 -m unittest discover tests` or pytest).
 
 Unit tests always run. The server tests start kennel.py on a free port in a
-temporary directory (a copy of kennel.py and its own data.json, so the real
-data.json is never touched) and listen for its syslog events on a local UDP
+temporary directory (a copy of the three modules and its own data.json, so the
+real data.json is never touched) and listen for its syslog events on a local UDP
 socket. The sign-in tests need the family database and only run when
 KENNEL_TEST_DATABASE_URL is set, e.g.
 
@@ -11,7 +11,13 @@ KENNEL_TEST_DATABASE_URL is set, e.g.
 
 with users alice/alice-pw (app admin), bob/bob-pw (app user), ro/ro-pw
 (read-only app user) and nope/nope-pw (no access) in schema `shared`
-(KENNEL_TEST_AUTH_SCHEMA). The tests only add and remove app_sessions rows.
+(KENNEL_TEST_AUTH_SCHEMA). Those tests only add and remove app_sessions rows
+(and Kennel puts itself in app_registry).
+
+The tests of 321Theater's answer (AccessTest) also need a 321Theater 3.110+
+schema, Kennel's role with the grants on app_registry and app_access_check, and
+KENNEL_TEST_ADMIN_DATABASE_URL: a role that may write users and app_access.
+Use a throw-away database: they add and delete users.
 """
 import http.client
 import json
@@ -33,6 +39,7 @@ sys.path.insert(0, str(ROOT))
 import kennel  # noqa: E402
 
 TEST_DB = os.environ.get('KENNEL_TEST_DATABASE_URL', '')
+TEST_ADMIN_DB = os.environ.get('KENNEL_TEST_ADMIN_DATABASE_URL', '')
 TEST_SCHEMA = os.environ.get('KENNEL_TEST_AUTH_SCHEMA', 'shared')
 
 TOOLS = [
@@ -96,6 +103,8 @@ class EnvFileTest(unittest.TestCase):
         self.assertEqual(values['DATABASE_URL'], '')
         self.assertEqual(values['SYSLOG_HOST'], '')
         self.assertEqual(values['SYSLOG_PORT'], '514')
+        self.assertEqual(values['APP_ACCESS_ENFORCE'], '0')     # an update never switches the rule
+        self.assertEqual(values['APP_URL'], '')
         self.assertNotIn('SESSION_COOKIE_SECURE', values)       # written commented out
         self.assertIn('# SESSION_COOKIE_DOMAIN=', text)
         kennel.ensure_env_file(self.path)
@@ -143,9 +152,10 @@ class HelpersTest(unittest.TestCase):
 class Server:
     """kennel.py running in its own temp directory, with a UDP syslog listener."""
 
-    def __init__(self, auth_schema='', database_url='', extra_env=None):
+    def __init__(self, auth_schema='', database_url='', extra_env=None, args=('kennel.py',)):
         self.dir = pathlib.Path(tempfile.mkdtemp())
-        shutil.copy(ROOT / 'kennel.py', self.dir / 'kennel.py')
+        for module in ('kennel.py', 'app_access.py', 'theater_access.py'):
+            shutil.copy(ROOT / module, self.dir / module)
         (self.dir / 'data.json').write_text(json.dumps({'tools': TOOLS}))
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(('127.0.0.1', 0))
@@ -154,7 +164,7 @@ class Server:
         env = dict(os.environ, KENNEL_PORT=str(self.port), KENNEL_HOST='127.0.0.1',
                    AUTH_DB_SCHEMA=auth_schema, DATABASE_URL=database_url,
                    SYSLOG_HOST='127.0.0.1', SYSLOG_PORT=str(self.udp.getsockname()[1]), **(extra_env or {}))
-        self.proc = subprocess.Popen([sys.executable, '-u', 'kennel.py'], cwd=self.dir, env=env,
+        self.proc = subprocess.Popen([sys.executable, '-u', *args], cwd=self.dir, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.events = []
         deadline = time.time() + 15
@@ -286,6 +296,7 @@ class SyslogShutdownTest(unittest.TestCase):
 
 class DatabaseDownTest(unittest.TestCase):
     """Sign-in configured but the database can't be reached: fail closed."""
+    enforce, severity = '0', '132'                             # local0 warning
 
     @classmethod
     def setUpClass(cls):
@@ -293,7 +304,8 @@ class DatabaseDownTest(unittest.TestCase):
             import psycopg2  # noqa: F401
         except ImportError:
             raise unittest.SkipTest('psycopg2 not installed')
-        cls.srv = Server('shared', f'postgresql://app:app@127.0.0.1:{free_port()}/family')
+        cls.srv = Server('shared', f'postgresql://app:app@127.0.0.1:{free_port()}/family',
+                         {'APP_ACCESS_ENFORCE': cls.enforce})
 
     @classmethod
     def tearDownClass(cls):
@@ -312,6 +324,11 @@ class DatabaseDownTest(unittest.TestCase):
         self.assertEqual(srv.save(TOOLS, cookie=cookie)[0], 503)
         self.assertEqual(srv.login('alice', 'alice-pw')[0], 503)
         srv.event('signin_unavailable', 'reason=database')
+        self.assertTrue(srv.event('access_not_registered', '3.110.0', 'app_registry').startswith(f'<{self.severity}>'))
+
+
+class DatabaseDownEnforceTest(DatabaseDownTest):
+    enforce, severity = '1', '131'                             # local0 error
 
 
 @unittest.skipUnless(TEST_DB, 'set KENNEL_TEST_DATABASE_URL to run the sign-in tests')
@@ -546,6 +563,228 @@ class SignInTest(unittest.TestCase):
             srv.event('signin_unavailable', 'reason=grants', 'no_such_schema')
         finally:
             srv.stop()
+
+
+# kennel.py with answers kept for 0.3 s instead of 30, and "the access check gets no answer"
+# while a file `down` exists in its directory (the sessions stay readable).
+FAST = """
+import os, kennel
+configure = kennel.configure
+def fast():
+    configure()
+    access = kennel.access_gate.access
+    access._ttl, connect = 0.3, access._connect
+    def maybe():
+        if os.path.exists('down'):
+            raise OSError('down')
+        return connect()
+    access._connect = maybe
+kennel.configure = fast
+kennel.main()
+"""
+
+
+@unittest.skipUnless(TEST_DB and TEST_ADMIN_DB, 'set KENNEL_TEST_DATABASE_URL and '
+                     'KENNEL_TEST_ADMIN_DATABASE_URL to run the 321Theater access tests')
+class AccessTest(unittest.TestCase):
+    """APP_ACCESS_ENFORCE=1: 321Theater's answer decides; 0: it is only logged."""
+
+    @classmethod
+    def setUpClass(cls):
+        import psycopg2
+        cls.db = psycopg2.connect(TEST_ADMIN_DB, connect_timeout=5)
+        cls.db.autocommit = True
+        cls.srv = Server(TEST_SCHEMA, TEST_DB, {'APP_ACCESS_ENFORCE': '1', 'APP_URL': 'http://kennel.example.org'},
+                         args=('-c', FAST))
+        cls.observe = Server(TEST_SCHEMA, TEST_DB, {'APP_ACCESS_ENFORCE': '0'})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.observe.stop()
+        cls.db.close()
+
+    def setUp(self):
+        self.uids = []
+
+    def tearDown(self):
+        self.sql(f'DELETE FROM "{TEST_SCHEMA}".app_sessions WHERE user_id = ANY(%s)', self.uids)
+        self.sql(f'DELETE FROM "{TEST_SCHEMA}".app_access WHERE user_id = ANY(%s)', self.uids)
+        self.sql(f'DELETE FROM "{TEST_SCHEMA}".users WHERE id = ANY(%s)', self.uids)
+
+    def sql(self, query, *args):
+        with self.db.cursor() as cur:
+            cur.execute(query, args)
+            return cur.fetchone() if cur.description else None
+
+    def user(self, access=True, **flags):
+        """A new user (name = password); returns (id, name)."""
+        import hashlib
+        name = 'acc_' + secrets.token_hex(4)
+        hashed = 'pbkdf2:sha256:1000$salt$' + hashlib.pbkdf2_hmac('sha256', name.encode(), b'salt', 1000).hex()
+        cols = {'username': name, 'password_hash': hashed, 'display_name': name, 'role': 'user', **flags}
+        uid = self.sql(f'INSERT INTO "{TEST_SCHEMA}".users ({", ".join(cols)}) '
+                       f'VALUES ({", ".join(["%s"] * len(cols))}) RETURNING id', *cols.values())[0]
+        self.uids.append(uid)
+        if access:
+            self.select(uid)
+        return uid, name
+
+    def select(self, uid):
+        self.sql(f'INSERT INTO "{TEST_SCHEMA}".app_access (app_key, user_id) VALUES (%s, %s)', kennel.APP_KEY, uid)
+
+    def set(self, uid, **cols):
+        self.sql(f'UPDATE "{TEST_SCHEMA}".users SET {", ".join(c + " = %s" for c in cols)} WHERE id = %s',
+                 *cols.values(), uid)
+
+    def session(self, uid, name, **data):
+        """A session row made by a sister app."""
+        sid = secrets.token_urlsafe(32)
+        self.sql(f"""INSERT INTO "{TEST_SCHEMA}".app_sessions (sid, user_id, data, expires_at)
+                     VALUES (%s, %s, %s, (now() AT TIME ZONE 'utc') + interval '1 hour')""",
+                 sid, uid, json.dumps({'user_id': uid, 'username': name, **data}))
+        return sid
+
+    def session_data(self, sid):
+        row = self.sql(f'SELECT data FROM "{TEST_SCHEMA}".app_sessions WHERE sid = %s', sid)
+        return row and json.loads(row[0])
+
+    def assert_in(self, sid, admin=False, srv=None):
+        srv = srv or self.srv
+        status, _, body = srv.get('/', cookie=sid)
+        self.assertEqual(status, 200)
+        self.assertIn('Secret Kennel', body)
+        self.assertEqual('href="/kennel-admin"' in body, admin)
+        self.assertEqual(srv.get('/kennel-admin', cookie=sid)[0], 200 if admin else 403)
+        self.assertEqual(srv.save(TOOLS, cookie=sid)[0], 200 if admin else 403)
+
+    def assert_refused(self, sid, note='does not have access to The Kennel'):
+        status, resp, body = self.srv.get('/', cookie=sid)
+        self.assertEqual(status, 200)                           # the public tools, with a note
+        self.assertIn('Open Gate', body)
+        self.assertIn(note, body)
+        for marker in PRIVATE_MARKERS + (kennel.STREAM_URL, 'href="/kennel-admin"'):
+            self.assertNotIn(marker, body)
+        status, resp, body = self.srv.get('/kennel-admin', cookie=sid)
+        self.assertEqual((status, resp.getheader('Location')), (403, None))
+        self.assertIn(note, body)
+        self.assertEqual(self.srv.save(TOOLS, cookie=sid)[0], 403)
+        self.assertEqual(self.srv.get('/login', cookie=sid)[0], 200)     # no redirect loop
+        self.assertIsNotNone(self.session_data(sid))            # still signed in to the other apps
+
+    def test_registered(self):
+        row = self.sql(f'SELECT name, description, version FROM "{TEST_SCHEMA}".app_registry WHERE app_key = %s',
+                       'the-kennel')
+        self.assertEqual(row, ('The Kennel', kennel.APP_DESCRIPTION, kennel.VERSION))
+        self.srv.event('access_mode', 'mode=enforce')
+        self.observe.event('access_mode', 'mode=observe')
+
+    def test_who_gets_in(self):
+        for flags, access, admin in (({'is_app_user': 1}, True, False), ({'is_app_admin': 1}, True, True),
+                                     ({'is_app_user': 1, 'role': 'admin'}, True, False),
+                                     ({'is_app_user': 1}, False, None), ({'is_app_admin': 1}, False, None),
+                                     ({}, True, None), ({'role': 'admin'}, True, None),
+                                     ({'is_app_user': 1, 'is_locked': 1}, True, None),
+                                     ({'is_app_user': 1, 'is_pending': 1}, True, None)):
+            with self.subTest(flags=flags, access=access):
+                uid, name = self.user(access, **flags)
+                status, resp, body = self.srv.login(name, name)
+                sister = self.session(uid, name)
+                if admin is None:
+                    self.assertEqual(status, 403)
+                    self.assertIsNone(session_cookie(resp))
+                    self.assertIn('does not have access to The Kennel', body)
+                    self.assert_refused(sister)
+                    self.srv.event('access_refused', f'user={name}', f'uid={uid}')
+                    self.srv.event('login_refused', f'user={name}', 'reason=no_access')
+                else:
+                    self.assertEqual(status, 302)
+                    self.assert_in(sid_of(session_cookie(resp)), admin)
+                    self.assert_in(sister, admin)
+
+    def test_wrong_password_says_nothing_about_access(self):
+        _, name = self.user(False, is_app_user=1)
+        status, _, body = self.srv.login(name, 'wrong')
+        self.assertEqual(status, 401)
+        self.assertNotIn('does not have access', body)
+
+    def test_old_verdict_in_the_session_does_not_count(self):
+        now = time.time()
+        uid, name = self.user(is_app_user=1)
+        self.assert_in(self.session(uid, name, kennel={'uid': uid, 'at': now, 'deny': 'old', 'name': name,
+                                                       'operate': True, 'admin': True}))
+        uid, name = self.user(False, is_app_user=1)
+        self.assert_refused(self.session(uid, name, is_app_admin=True, role='admin', kennel={
+            'uid': uid, 'at': now, 'deny': None, 'name': name, 'operate': True, 'admin': True}))
+
+    def test_changes_while_signed_in(self):
+        uid, name = self.user(is_app_admin=1)
+        sid = sid_of(session_cookie(self.srv.login(name, name)[1]))
+        self.assert_in(sid, admin=True)
+        self.sql(f'DELETE FROM "{TEST_SCHEMA}".app_access WHERE user_id = %s', uid)
+        time.sleep(0.4)
+        self.assert_refused(sid)
+        self.srv.event('access_refused', f'user={name}', 'reason=no_access')
+        self.select(uid)
+        time.sleep(0.4)
+        self.assert_in(sid, admin=True)
+        self.set(uid, is_locked=1)
+        time.sleep(0.4)
+        self.assert_refused(sid)
+        self.srv.event('access_refused', f'user={name}', 'reason=locked')
+        self.assertNotIn('reason', json.dumps(self.session_data(sid)))   # the answer is not kept there
+
+    def test_temporary_password(self):
+        uid, name = self.user(is_app_user=1, must_change_password=1)
+        status, _, body = self.srv.login(name, name)
+        self.assertEqual(status, 403)
+        self.assertIn('change your password in 321Theater', body)
+        self.srv.event('login_refused', f'user={name}', 'reason=must_change_password')
+        sid = self.session(uid, name)
+        self.assert_refused(sid, 'change your password in 321Theater')
+        self.set(uid, must_change_password=0)
+        self.assert_in(sid)                                     # at once, although the old verdict said no
+
+    def test_readonly_admin_cannot_save(self):
+        uid, name = self.user(is_app_admin=1, is_readonly=1)
+        sid = self.session(uid, name)
+        self.assertEqual(self.srv.get('/kennel-admin', cookie=sid)[0], 200)
+        self.assertEqual(self.srv.save(TOOLS, cookie=sid)[0], 403)
+        self.srv.event('request_refused', 'reason=read_only', f'user={name}')
+
+    def test_no_answer_lets_nobody_in(self):
+        uid, name = self.user(is_app_admin=1)
+        sid = self.session(uid, name)
+        self.assert_in(sid, admin=True)
+        (self.srv.dir / 'down').touch()
+        try:
+            time.sleep(0.4)
+            status, _, body = self.srv.get('/', cookie=sid)
+            self.assertEqual(status, 200)
+            self.assertIn('database cannot be reached', body)
+            for marker in PRIVATE_MARKERS + (kennel.STREAM_URL,):
+                self.assertNotIn(marker, body)
+            self.assertEqual(self.srv.get('/kennel-admin', cookie=sid)[0], 503)
+            self.assertEqual(self.srv.save(TOOLS, cookie=sid)[0], 503)
+            status, resp, _ = self.srv.login(name, name)
+            self.assertEqual((status, session_cookie(resp)), (503, None))
+            self.assertTrue(self.srv.event('access_unavailable').startswith('<131>'))
+        finally:
+            (self.srv.dir / 'down').unlink()
+        self.assert_in(sid, admin=True)                         # still signed in afterwards
+
+    def test_observe_keeps_the_old_rule_and_logs(self):
+        uid, name = self.user(False, role='admin')
+        status, resp, _ = self.observe.login(name, name)
+        self.assertEqual(status, 302)
+        self.assert_in(sid_of(session_cookie(resp)), admin=True, srv=self.observe)
+        self.assertTrue(self.observe.event('access_would_refuse', f'user={name}', 'reason=not_app_user')
+                        .startswith('<132>'))
+        uid, name = self.user(is_app_user=1, role='admin')
+        self.assert_in(self.session(uid, name), admin=True, srv=self.observe)
+        self.observe.event('access_would_lose_admin', f'user={name}')
+        uid, name = self.user()                                 # selected, but the old rule says no
+        self.assertEqual(self.observe.login(name, name)[0], 403)
 
 
 if __name__ == '__main__':

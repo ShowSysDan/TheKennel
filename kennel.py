@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-The Kennel — single-file Python server
+The Kennel — Python server (sign-in also needs app_access.py and theater_access.py next to it)
 Run with:  sudo python3 kennel.py
 (port 80 requires root on Linux/macOS; on Windows run as Administrator)
 """
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # ═══════════════════════════════════════════════════════════════
 #  SERVER CONFIG
@@ -28,10 +28,14 @@ HOST = ""           # "" = all interfaces; "127.0.0.1" = localhost only
 #   DATABASE_URL           postgresql://user:pass@host:5432/db ("" = no sign-in yet)
 #   SESSION_COOKIE_SECURE  1 = send the sign-in cookie over HTTPS only
 #   SESSION_COOKIE_DOMAIN  e.g. .example.org to share sign-in with sibling hosts
+#   APP_ACCESS_ENFORCE     1 = 321Theater decides who may use The Kennel, 0 = the old rule does
+#   APP_URL                The Kennel's address, shown in 321Theater -> Connected Apps
 AUTH_DB_SCHEMA        = ""
 DATABASE_URL          = ""
 SESSION_COOKIE_SECURE = False
 SESSION_COOKIE_DOMAIN = ""
+APP_ACCESS_ENFORCE    = "0"
+APP_URL               = ""
 # ═══════════════════════════════════════════════════════════════
 
 
@@ -138,6 +142,11 @@ ENV_KEYS = [
     ('SYSLOG_HOST', 'SYSLOG_HOST=',
      'Syslog server for Kennel events (RFC 5424 over UDP, app-name kennel), e.g. FetchLog. Empty = off.'),
     ('SYSLOG_PORT', 'SYSLOG_PORT=514', 'UDP port of that syslog server.'),
+    ('APP_ACCESS_ENFORCE', 'APP_ACCESS_ENFORCE=0',
+     '1 = only the users selected in 321Theater (Settings -> Connected Apps) may use The Kennel.\n'
+     '# 0 = the old rule decides and the log says who 321Theater would refuse. Select the users first.'),
+    ('APP_URL', 'APP_URL=',
+     "The Kennel's address, shown in 321Theater -> Connected Apps, e.g. http://kennel.example.org. Optional."),
 ]
 
 
@@ -245,17 +254,18 @@ _syslog_queue = None                     # queue.Queue while syslog is on
 _syslog_dropped = 0
 
 
-def _event_value(v):
+def _event_value(v, limit=200):
     if isinstance(v, bool):
         v = int(v)
-    s = _CONTROL.sub(' ', str(v))[:200]   # one event = one line
+    s = _CONTROL.sub(' ', str(v))[:limit]   # one event = one line
     if not s or _NEEDS_QUOTES.search(s):
         s = '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
     return s
 
 
 def format_event(name, fields):
-    return ' '.join([f'event={name}'] + [f'{k}={_event_value(v)}' for k, v in fields.items() if v is not None])
+    return ' '.join([f'event={name}'] + [f'{k}={_event_value(v, 400 if k == "detail" else 200)}'
+                                         for k, v in fields.items() if v is not None])
 
 
 def syslog_frame(name, msg, level='info', when=None):
@@ -327,11 +337,17 @@ def syslog_flush(timeout=2.0):
 #  Sign-in — the family's shared sessions (same contract as 321Theater,
 #  QSYSRadio, Leash, ...): cookie `session` = opaque id of a row in
 #  <schema>.app_sessions; users are READ from <schema>.users. Kennel never
-#  creates or alters anything in that schema.
+#  creates or alters anything in that schema. Who may use The Kennel is decided
+#  by verdict() (the old rule) or, with APP_ACCESS_ENFORCE=1, by 321Theater
+#  (app_access.py): see KennelHandler._access().
 # ───────────────────────────────────────────────────────────────
 APP_NAME = 'The Kennel'
+APP_KEY = 'the-kennel'          # its permanent id in 321Theater: a new key is a new app with no users
+APP_DESCRIPTION = 'Dashboard that gathers all of our production tools into one place.'
 AUTH_ON = False                 # set by configure_auth() at startup
 pg = None                       # psycopg2, imported only when sign-in is on
+app_access = None               # app_access.py, the same
+access_gate = None              # app_access.AppAccess, set by configure() when sign-in is on
 SCHEMA_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,62}$')
 SID_RE = re.compile(r'^[A-Za-z0-9_-]{20,128}$')
 NEXT_RE = re.compile(r'^/(?![/\\])[!-~]*$')
@@ -345,6 +361,8 @@ USER_COLS = ('id, username, password_hash, display_name, role, must_change_passw
 SHARED_NEEDS = (('users', ('SELECT',)), ('app_sessions', ('SELECT', 'INSERT', 'UPDATE', 'DELETE')))
 SIGNIN_UNAVAILABLE = ('Sign-in is not available: The Kennel cannot use the shared user tables. '
                       'An administrator should check the server log.')
+NO_ACCESS = f'Your account does not have access to {APP_NAME}. Ask an administrator to enable it.'
+CHANGE_PASSWORD = f'You must change your password in 321Theater before using {APP_NAME}.'
 DB_UNAVAILABLE = 'Sign-in is not available right now: the database cannot be reached. Try again shortly.'
 PSYCOPG2_MISSING = ('Sign-in is configured (AUTH_DB_SCHEMA and DATABASE_URL are set) but the PostgreSQL '
                     'driver psycopg2 is not installed and could not be installed automatically.\n'
@@ -439,10 +457,36 @@ def db_connect():
     return conn
 
 
+def _access_event(event, **fields):
+    """Events of app_access.py -> emit(), with their severity."""
+    if event == 'access_mode':
+        level = 'info'
+    elif event in ('access_unavailable', 'access_not_registered') and APP_ACCESS_ENFORCE:
+        level = 'error'
+    else:
+        level = 'warning'
+    if 'user' in fields:
+        fields['user'] = _clean(fields['user'])
+    emit(event, level, **fields)
+
+
+def start_access():
+    """Put The Kennel in 321Theater's list of apps. Whatever is missing there never stops sign-in here."""
+    global app_access, access_gate, APP_ACCESS_ENFORCE
+    import app_access
+    APP_ACCESS_ENFORCE, problem = app_access.parse_enforce(APP_ACCESS_ENFORCE)
+    if problem:
+        log(f"WARNING: {problem}")
+    access_gate = app_access.AppAccess(db_connect, APP_KEY, APP_NAME, description=APP_DESCRIPTION, url=APP_URL,
+                                       version=VERSION, shared_schema=AUTH_DB_SCHEMA,
+                                       enforce=APP_ACCESS_ENFORCE, notify=_access_event)
+    access_gate.start()
+
+
 def configure():
     """Read the settings (.env completed first), start syslog, turn sign-in on if configured."""
     global PORT, HOST, AUTH_DB_SCHEMA, DATABASE_URL, SESSION_COOKIE_SECURE, SESSION_COOKIE_DOMAIN
-    global AUTH_ON, _SHARED_ERRORS
+    global AUTH_ON, _SHARED_ERRORS, APP_ACCESS_ENFORCE, APP_URL
     ensure_env_file()
     file_values = read_env_file()
 
@@ -456,6 +500,8 @@ def configure():
     secure = get('SESSION_COOKIE_SECURE', SESSION_COOKIE_SECURE)
     SESSION_COOKIE_SECURE = secure is True or str(secure).strip().lower() in ('1', 'true', 'yes', 'on')
     SESSION_COOKIE_DOMAIN = get('SESSION_COOKIE_DOMAIN', SESSION_COOKIE_DOMAIN).strip()
+    APP_ACCESS_ENFORCE = get('APP_ACCESS_ENFORCE', APP_ACCESS_ENFORCE)
+    APP_URL = get('APP_URL', APP_URL).strip()
     syslog_port = get('SYSLOG_PORT', '514').strip() or '514'
     if not syslog_port.isdigit() or not 0 < int(syslog_port) < 65536:
         sys.exit(f"SYSLOG_PORT={syslog_port!r} is not a valid port.")
@@ -493,19 +539,21 @@ def configure():
             log("shared tables OK")
     except pg.Error as e:
         emit('signin_unavailable', 'error', reason='database', detail=_first_line(e))
+    start_access()
 
 
 def verdict(u):
-    """Kennel's own permission verdict for a users row (never trust a sister app's flags)."""
+    """Kennel's own permission verdict for a users row (never trust a sister app's flags).
+    `deny` and `admin` are the old rule: they count only while APP_ACCESS_ENFORCE is 0."""
     admin = bool(u.get('is_app_admin') or u.get('role') == 'admin')
     allowed = bool(u.get('is_app_user') or admin)
     deny = None
     if not allowed:
-        deny = f'Your account does not have access to {APP_NAME}. Ask an administrator to enable it.'
+        deny = NO_ACCESS
     elif u.get('must_change_password'):
-        deny = f'You must change your password in 321Theater before using {APP_NAME}.'
+        deny = CHANGE_PASSWORD
     return {'uid': u['id'], 'at': time.time(), 'deny': deny, 'name': u.get('display_name') or u['username'],
-            'operate': allowed and not u.get('is_readonly'), 'admin': admin}
+            'operate': not u.get('is_readonly'), 'admin': admin}
 
 
 def rate_limited(ip):
@@ -1630,8 +1678,26 @@ class KennelHandler(http.server.BaseHTTPRequestHandler):
                    now + timedelta(seconds=SESSION_LIFETIME_S)))
         return session_cookie(s.sid)
 
+    def _access(self, uid, username, v, fresh=False):
+        """(deny message or None, admin) for a user with verdict v: the old rule's, or with
+        APP_ACCESS_ENFORCE=1 321Theater's answer instead (never kept in the session)."""
+        old = v.get('deny'), bool(v.get('admin'))
+        if old[0] and not access_gate.enforce:
+            return old
+        try:
+            answer = access_gate.decide(uid, username, old_admin=old[1], fresh=fresh)
+        except app_access.AccessUnavailable as e:
+            raise AuthUnavailable(SIGNIN_UNAVAILABLE if isinstance(e.__cause__, _SHARED_ERRORS)
+                                  else DB_UNAVAILABLE) from None
+        if answer is None:
+            return old
+        if answer.allowed:
+            return None, answer.is_admin
+        return CHANGE_PASSWORD if answer.reason == 'must_change_password' else NO_ACCESS, False
+
     def _user(self):
-        """The signed-in user with Kennel's own verdict, or None. Re-reads the user every 5 min."""
+        """The signed-in user with Kennel's own verdict, or None. Re-reads the user every 5 min;
+        321Theater's answer is at most 30 s old."""
         if self._cu is not _UNSET:
             return self._cu
         if self.sess is None:
@@ -1652,8 +1718,10 @@ class KennelHandler(http.server.BaseHTTPRequestHandler):
                     v = s['kennel'] = verdict(u)
                     s.modified = True
             if v:
-                user = {'id': uid, 'username': str(s.get('username') or ''), 'name': str(v.get('name') or ''),
-                        'deny': v.get('deny'), 'operate': bool(v.get('operate')), 'admin': bool(v.get('admin'))}
+                username = str(s.get('username') or '')
+                deny, admin = self._access(uid, username, v)
+                user = {'id': uid, 'username': username, 'name': str(v.get('name') or ''),
+                        'deny': deny, 'operate': bool(v.get('operate')), 'admin': admin}
         self._cu = user
         return user
 
@@ -1756,10 +1824,11 @@ class KennelHandler(http.server.BaseHTTPRequestHandler):
             emit('login_failed', 'warning', user=_clean(username), ip=ip)
             return self._html(401, login_html('Invalid username or password.', username, nxt))
         v = verdict(user)
-        if v['deny']:
-            reason = 'must_change_password' if v['admin'] or user.get('is_app_user') else 'no_access'
+        deny, _ = self._access(user['id'], user['username'], v, fresh=True)
+        if deny:
+            reason = 'must_change_password' if deny == CHANGE_PASSWORD else 'no_access'
             emit('login_refused', 'warning', user=user['username'], ip=ip, reason=reason)
-            return self._html(403, login_html(v['deny'], username, nxt))
+            return self._html(403, login_html(deny, username, nxt))
         if not self.sess.new:                 # fixation defence: the old id is gone, a new one minted
             self._sql(f'DELETE FROM {_table("app_sessions")} WHERE sid = %s', (self.sess.sid,))
         s = self.sess = Session()

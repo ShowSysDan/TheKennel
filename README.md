@@ -1,8 +1,8 @@
 # The Kennel
 
-**Version 1.2.0**
+**Version 1.3.0**
 
-A single-file Python dashboard that gathers all of our production tools into one
+A small Python dashboard that gathers all of our production tools into one
 place ("our tools — one kennel"). Serves a card grid grouped by section, with
 built-in search, an inline stream player for DPC Radio, and a web-based admin
 editor. No dependencies beyond the Python 3 standard library — except that the
@@ -13,10 +13,12 @@ PostgreSQL driver `psycopg2`, imported only when sign-in is turned on.
 
 | File        | Purpose                                                            |
 |-------------|--------------------------------------------------------------------|
-| `kennel.py` | The entire server: config, HTML templates, and HTTP handler.       |
+| `kennel.py` | The server: config, HTML templates, and HTTP handler.              |
+| `app_access.py` | Moves sign-in from the old rule to 321Theater's answer (see [Who may use The Kennel](#who-may-use-the-kennel)). Used only when sign-in is on; the same file is in each app of the family. |
+| `theater_access.py` | 321Theater's client file, copied unchanged. Don't edit it. |
 | `data.json` | The tool list. Created automatically on first run; edited via the admin page. |
 | `.env`      | Per-machine settings (sign-in database, syslog). Created and completed automatically on startup; not in git. |
-| `tests/`    | `test_kennel.py`: unit and server tests (stdlib `unittest`). |
+| `tests/`    | `test_kennel.py`: unit and server tests; `test_app_access.py`: unit tests of `app_access.py` (stdlib `unittest`). |
 
 ## Running
 
@@ -52,6 +54,8 @@ systemd `Environment=` line) win over `.env`.
 | `SESSION_COOKIE_DOMAIN` | *(commented)* | e.g. `.example.org` to share the sign-in with apps on other host names. |
 | `SYSLOG_HOST` | *(empty)* | Syslog server (e.g. FetchLog) for Kennel's events. Empty = off. |
 | `SYSLOG_PORT` | `514` | Its UDP port. |
+| `APP_ACCESS_ENFORCE` | `0` | `1` = 321Theater decides who may use The Kennel; `0` = the old rule does. See [Who may use The Kennel](#who-may-use-the-kennel). |
+| `APP_URL` | *(empty)* | The Kennel's address (`http://…` or `https://…`), shown in 321Theater → Connected Apps. Optional. |
 | `KENNEL_PORT` / `KENNEL_HOST` | *(not written)* | Override `PORT` / `HOST` from the config block. |
 
 ### Updating
@@ -91,14 +95,52 @@ missing it logs the exact `GRANT` needed and sign-in answers 503.
 | Visitor | Dashboard `/` | `/kennel-admin` and saving |
 |---------|---------------|----------------------------|
 | Signed out | Only tools marked **Public**, plus a **Sign in** button. The stream player only if `PLAYER_PUBLIC = True` (config block). | Sent to the sign-in page (API: `401`). |
-| Signed in, no access to The Kennel (not `is_app_user`/`is_app_admin`/role `admin`, or a pending password change) | Same as signed out, with a note why. | `403`. |
-| App user (`is_app_user`) | Every tool and the player. | `403`. |
-| Admin (`is_app_admin` or role `admin`) | Every tool, plus an **Admin** button. | Allowed — unless `is_readonly`, which can open the editor but not save. |
+| Signed in, no access to The Kennel (or a pending password change) | Same as signed out, with a note why. | `403`. |
+| User | Every tool and the player. | `403`. |
+| Administrator | Every tool, plus an **Admin** button. | Allowed — unless `is_readonly`, which can open the editor but not save. |
 
 Non-public tools never reach a signed-out browser: the page, its embedded JSON
 and the player URL are all built from the filtered list. Tools without a
 `public` flag (everything from before 1.2.0) count as not public. While sign-in
 is off the flag is ignored and every tool shows.
+
+### Who may use The Kennel
+
+When it starts with sign-in on, The Kennel puts itself in 321Theater's list of
+apps (key `the-kennel`). `APP_ACCESS_ENFORCE` says who decides:
+
+| | `0`, observe (default) | `1`, enforce |
+|---|---|---|
+| May use The Kennel | `is_app_user`, `is_app_admin` or role `admin` | **App User or App Admin**, and **selected for The Kennel** in 321Theater → Settings → Connected Apps; not locked or waiting for approval |
+| Administrator | `is_app_admin` or role `admin` | **App Admin**, and selected |
+| Takes effect | Within 5 minutes | Within 30 seconds |
+| 321Theater gives no answer | The old rule decides | Nobody gets in: public tools only, everything else 503 |
+
+In observe mode nothing changes for anybody; the log says who enforce would
+refuse. In enforce mode the role `admin` alone no longer opens The Kennel or
+makes an administrator: those people need App User or App Admin, and access. A
+read-only user can't save in either mode.
+
+To switch over:
+
+1. Update 321Theater to 3.110.0 or later. If The Kennel has its own database
+   role, the database owner runs once (with your role):
+
+   ```sql
+   GRANT USAGE ON SCHEMA shared TO kennel;
+   GRANT SELECT ON shared.app_access_check TO kennel;
+   GRANT SELECT, INSERT, UPDATE ON shared.app_registry TO kennel;
+   ```
+
+   Don't give it write rights on `app_access` or `users`.
+2. Update and restart The Kennel. Without step 1 sign-in keeps working, and the
+   log has `access_not_registered`.
+3. In 321Theater, open **Settings → Connected Apps → The Kennel** and select its
+   users.
+4. Watch the log for `access_would_refuse` and `access_would_lose_admin` until
+   only people who should lose access are left.
+5. Set `APP_ACCESS_ENFORCE=1` in `.env` and restart. To undo, set it back to `0`
+   and restart.
 
 **Sessions.** The `session` cookie holds only a random id of a row in
 `shared.app_sessions` (HttpOnly, SameSite=Lax, 12 hours, slid forward when the
@@ -108,8 +150,9 @@ apps on ports 5000, 5300, … share one sign-in — and signing out here signs y
 out of all of them. Set `SESSION_COOKIE_DOMAIN` (e.g. `.example.org`) only if
 apps on *different host names* should share it too; set
 `SESSION_COOKIE_SECURE=1` once Kennel is served over HTTPS only. Kennel keeps
-its own verdict under the session key `kennel` and re-reads the user from the
-database every 5 minutes, so flags written by a sister app are never trusted.
+its own verdict (the old rule) under the session key `kennel` and re-reads the
+user from the database every 5 minutes, so flags written by a sister app are
+never trusted. 321Theater's answer is never kept in the session.
 
 **Safety.** 15 sign-in attempts per minute per IP; same work for unknown users
 as for wrong passwords; `next=` only to local paths; POSTs from other sites are
@@ -145,6 +188,12 @@ the queue is full events are dropped, and network errors are ignored.
 | `signin_unavailable` | error | `reason` (`database` / `grants`), `detail` | The database can't be reached, or the shared tables/grants are missing (at most once a minute per reason). |
 | `admin_save` | info | `user`, `ip`, `tools`, `public` | The tool list was saved (`user` is absent while sign-in is off). |
 | `request_refused` | warning | `reason` (`cross_origin` / `admin_only` / `read_only` / `no_access`), `path`, `user`, `ip` | A request was refused. |
+| `access_mode` | info | `mode` (`observe` / `enforce`) | The server started with sign-in on. |
+| `access_would_refuse` | warning | `user`, `uid`, `reason` | Observe: 321Theater would refuse this user (at most every 10 minutes per user). |
+| `access_would_lose_admin` | warning | `user`, `uid`, `reason` | Observe: this administrator would be an ordinary user. |
+| `access_refused` | warning | `user`, `uid`, `reason` (`no_access` / `not_app_user` / `locked` / `pending` / `must_change_password` / `unknown`) | Enforce: 321Theater refused this user (at most once a minute per user). |
+| `access_unavailable` | error (observe: warning) | `reason`, `detail` | The access check got no answer. |
+| `access_not_registered` | error (observe: warning) | `detail` | The Kennel could not put itself in 321Theater's list, or `APP_URL` is not a web address and was left out. |
 
 ## Tests
 
@@ -152,9 +201,12 @@ the queue is full events are dropped, and network errors are ignored.
 python3 -m unittest discover tests -v
 # with the sign-in tests (needs the family database and its test users):
 KENNEL_TEST_DATABASE_URL=postgresql://app:app@localhost:5432/family python3 -m unittest discover tests -v
+# and the tests of 321Theater's answer (a throw-away database only: they add and delete users):
+KENNEL_TEST_DATABASE_URL=... KENNEL_TEST_ADMIN_DATABASE_URL=postgresql://owner:pw@localhost:5432/family \
+    python3 -m unittest discover tests -v
 ```
 
-The server tests run a copy of `kennel.py` in a temporary directory with its
+The server tests run a copy of the server in a temporary directory with its
 own `data.json`, so the real one is never touched.
 
 ## Troubleshooting history: intermittent 30–70 second page hangs (fixed in 1.1.0)
@@ -215,6 +267,7 @@ after which they completed in ~10 ms.
 
 | Version | Changes |
 |---------|---------|
+| 1.3.0   | Connects to 321Theater's Connected Apps (3.110+): The Kennel registers itself, and with `APP_ACCESS_ENFORCE=1` 321Theater decides who may use it and who is an administrator. Default `0`: the old rule still decides and the log says who would be refused. New settings `APP_ACCESS_ENFORCE`, `APP_URL`; new files `app_access.py`, `theater_access.py`; `access_*` events. |
 | 1.2.0   | Family sign-in (shared `session` cookie and `shared.app_sessions` rows; off unless `AUTH_DB_SCHEMA` and `DATABASE_URL` are set). Per-tool **Public** flag: signed-out visitors see only public tools and a Sign in button; Admin button for admins only; `/kennel-admin` and saving need an admin who isn't read-only. Syslog events (RFC 5424/UDP). Settings in a self-completing `.env`; `KENNEL_PORT`/`KENNEL_HOST`; tests. |
 | 1.1.0   | Fixed intermittent 30–70 s page hangs: threaded HTTP server, 10 s idle-connection timeout, `Content-Length` on all responses, async font loading. Version shown in page footers and startup banner. |
 | 1.0.x   | Initial single-file server: card grid with sections and search, inline stream player with pre-buffering, `/kennel-admin` editor, `data.json` persistence, `SO_REUSEADDR` restart fix. |
